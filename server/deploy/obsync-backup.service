@@ -1,0 +1,20 @@
+[Unit]
+Description=obsync daily backup
+# 以 obsync 运行：读 /var/lib/obsync（0750 obsync:obsync），写 /var/backups/obsync（0700 obsync:obsync）。
+# 不需要额外把 obsync 加进可读组——数据目录属主就是 obsync。
+# 取舍：如果坚持让备份目录 root-only，就把 User/Group 改成 root——代价是备份进程能读所有 vault 数据，
+# 且备份文件默认 root 所有；两种做法都比“备份目录对其它用户可读”安全。
+OnFailure=obsync-alert@%n.service
+
+[Service]
+Type=oneshot
+User=obsync
+Group=obsync
+ExecStart=/usr/local/bin/obsync-backup.sh
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/obsync
+UMask=0077

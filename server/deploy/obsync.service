@@ -1,0 +1,58 @@
+[Unit]
+Description=obsync - 服务端权威的 Obsidian 同步服务
+Documentation=file:///opt/obsync/README.md
+After=network.target
+# OnFailure 必须放在 [Unit] 段（放 [Service] 会被 systemd 忽略）。
+# obsync-alert@.service 与 /usr/local/bin/obsync-alert.sh 由 install.sh 安装。
+OnFailure=obsync-alert@%n.service
+
+[Service]
+Type=simple
+User=obsync
+Group=obsync
+WorkingDirectory=/opt/obsync
+
+# 令牌只从文件读取，不出现在 ps/argv 里。文件由 install.sh 生成：0640 root:obsync（服务只读）。
+# 可选环境变量（TZ 等）放 /etc/obsync/obsync.env；文件不存在也不影响启动。
+EnvironmentFile=-/etc/obsync/obsync.env
+ExecStart=/opt/obsync/obsync \
+    -addr 127.0.0.1:8787 \
+    -data /var/lib/obsync \
+    -token-file /etc/obsync/token \
+    -max-file-mb 64 \
+    -min-free-mb 500 \
+    -gc-days 30 \
+    -base-days 90 \
+    -audit-days 90 \
+    -backup-dir /var/backups/obsync \
+    -bulk-delete-limit 100 \
+    -bulk-delete-window 10
+Restart=always
+RestartSec=3
+
+# ---- 沙箱与权限收敛 ----
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0027
+MemoryMax=900M
+LimitNOFILE=8192
+ReadWritePaths=/var/lib/obsync
+
+[Install]
+WantedBy=multi-user.target
+
+# 安装：install -m 0644 obsync.service /etc/systemd/system/obsync.service（chmod 0644 即可）
+# unit 本身不含任何秘密，0644 即可；令牌在 /etc/obsync/token（0640 root:obsync）。

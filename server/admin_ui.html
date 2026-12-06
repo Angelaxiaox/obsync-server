@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Obsync 运维台</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--text:#1b1f24;--muted:#69707d;--line:#e5e7eb;--accent:#5b5bd6;--danger:#c0392b;--ok:#1f8a4c;--warn:#b7791f}
+@media(prefers-color-scheme:dark){:root{--bg:#121417;--card:#1b1e23;--text:#e8eaed;--muted:#9aa3ad;--line:#2b3038;--accent:#8b8bf0;--danger:#ff7a6e;--ok:#5bd18b;--warn:#e0b252}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1320px;margin:0 auto;padding:22px 16px 48px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:18px}
+h1{font-size:21px;margin:0} .sub{color:var(--muted);font-size:12px}
+.token{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap;align-items:center}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:7px 10px;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+button{cursor:pointer;background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.secondary{background:var(--card);color:var(--text);border-color:var(--line)}
+button.danger{background:var(--danger);border-color:var(--danger)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px 15px}
+.card .k{color:var(--muted);font-size:12px}.card .v{font-size:23px;font-weight:700;margin-top:4px;word-break:break-all}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;margin:14px 0;overflow:hidden}
+.sec-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 15px;border-bottom:1px solid var(--line)}
+.sec-head h2{font-size:15px;margin:0}.sec-head .tools{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.body{padding:12px 15px 15px;overflow:auto}
+table{width:100%;border-collapse:collapse;min-width:720px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top;font-size:13px}
+th{color:var(--muted);font-weight:600;white-space:nowrap}
+td.path{max-width:440px;word-break:break-all}.muted{color:var(--muted)}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+.badge{display:inline-block;padding:1px 7px;border-radius:999px;background:var(--bg);border:1px solid var(--line);font-size:12px}
+.badge.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
+.badge.bad{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,transparent)}
+.badge.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
+.empty{padding:22px;text-align:center;color:var(--muted)}
+.note{color:var(--muted);font-size:12px;margin-top:8px}
+#status{color:var(--muted);font-size:12px;min-height:18px}
+.toast{position:fixed;right:18px;bottom:18px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 15px;box-shadow:0 10px 30px rgba(0,0,0,.18);max-width:360px;display:none;z-index:9}
+.toast.show{display:block}
+@media(max-width:720px){.token{margin-left:0;width:100%} .token input{flex:1;min-width:180px} h1{font-size:18px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Obsync 运维台</h1>
+      <div class="sub">同步状态、删除审计、事件流与墓碑恢复；令牌只保存在本机浏览器</div>
+    </div>
+    <div class="token">
+      <input id="token" type="password" placeholder="服务端管理令牌" autocomplete="off">
+      <button id="load">加载</button>
+      <label class="sub"><input id="auto" type="checkbox" style="width:auto"> 15s 自动刷新</label>
+    </div>
+  </header>
+  <div id="status"></div>
+
+  <div class="cards" id="cards"></div>
+
+  <section>
+    <div class="sec-head"><h2>仓库规模</h2><div class="tools"><span class="sub" id="ver"></span></div></div>
+    <div class="body" id="vaults"><div class="empty">输入令牌后加载</div></div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>操作审计</h2>
+      <div class="tools">
+        <select id="audit-op"><option value="">全部操作</option><option>delete</option><option>put-file</option><option>folder</option><option>rename</option><option>restore</option><option>admin</option></select>
+        <input id="audit-device" placeholder="设备名" style="width:110px">
+        <select id="audit-since"><option value="1h">最近 1 小时</option><option value="24h" selected>最近 24 小时</option><option value="7d">最近 7 天</option><option value="">全部</option></select>
+        <button class="secondary" id="audit-refresh">刷新</button>
+      </div>
+    </div>
+    <div class="body" id="audit"><div class="empty">暂无数据</div></div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>文件事件流</h2>
+      <div class="tools">
+        <select id="event-vault"></select>
+        <select id="event-op"><option value="">全部事件</option><option>delete</option><option>restore</option><option>restored</option><option>created</option><option>fast-forward</option><option>mkdir</option><option>rename</option></select>
+        <button class="secondary" id="event-refresh">刷新</button>
+      </div>
+    </div>
+    <div class="body" id="events"><div class="empty">暂无数据</div></div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>最近删除（墓碑）</h2>
+      <div class="tools">
+        <select id="deleted-vault"></select>
+        <button class="secondary" id="deleted-refresh">刷新</button>
+        <button class="danger" id="restore-all">恢复全部墓碑</button>
+      </div>
+    </div>
+    <div class="body" id="deleted"><div class="empty">暂无数据</div></div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const BASE = location.pathname.replace(/\/v1\/admin\/ui\/?$/, "");
+let overview = null;
+let autoTimer = null;
+
+function token() { return $("#token").value.trim(); }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function fmtBytes(n) { n = Number(n || 0); if (n >= 1073741824) return (n/1073741824).toFixed(1)+" GB"; if (n >= 1048576) return (n/1048576).toFixed(1)+" MB"; if (n >= 1024) return Math.round(n/1024)+" KB"; return n+" B"; }
+function fmtTime(ts) { if (!ts) return "-"; const d = new Date(ts * 1000); return isNaN(d) ? "-" : d.toLocaleString(); }
+function toast(msg, bad) { const t = $("#toast"); t.textContent = msg; t.style.borderColor = bad ? "var(--danger)" : "var(--line)"; t.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 5000); }
+function setStatus(s) { $("#status").textContent = s || ""; }
+
+async function api(path, opts = {}) {
+  const r = await fetch(BASE + path, { ...opts, headers: { "X-Sync-Token": token(), "Content-Type": "application/json", ...(opts.headers || {}) } });
+  const text = await r.text();
+  let d = {};
+  try { d = text ? JSON.parse(text) : {}; } catch { d = { error: text }; }
+  if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+  return d;
+}
+
+function renderOverview(o) {
+  overview = o;
+  const t = o.totals || {};
+  const b = o.backup || {};
+  const cards = [
+    ["存活文件", t.files ?? 0], ["目录", t.dirs ?? 0], ["删除墓碑", t.deleted ?? 0],
+    ["近 1h 删除请求", o.deletes_1h ?? 0], ["仓库体积", fmtBytes(t.bytes)], ["磁盘剩余", (o.disk_free_mb ?? "-") + " MB"],
+    ["审计条数", o.audit_count ?? 0], ["最近备份", b.latest ? (b.latest + " · " + b.age_hours + "h 前") : (b.error || "无")],
+  ];
+  $("#cards").innerHTML = cards.map(([k, v]) => `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  $("#ver").textContent = "v" + (o.version || "") + " · uptime " + Math.floor((o.uptime_sec || 0) / 3600) + "h";
+  const vs = o.vaults || [];
+  $("#vaults").innerHTML = vs.length ? `<table><thead><tr><th>仓库</th><th>rev</th><th>文件</th><th>目录</th><th>墓碑</th><th>体积</th></tr></thead><tbody>${vs.map(v => `<tr><td>${esc(v.name)}</td><td class="mono">${esc(v.rev)}</td><td>${esc(v.files)}</td><td>${esc(v.dirs)}</td><td class="${v.deleted ? "badge warn" : ""}">${esc(v.deleted)}</td><td>${fmtBytes(v.bytes)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">还没有仓库</div>`;
+  const opts = vs.map(v => `<option value="${esc(v.name)}">${esc(v.name)}</option>`).join("");
+  for (const id of ["#event-vault", "#deleted-vault"]) { const el = $(id); const old = el.value; el.innerHTML = opts; if ([...el.options].some(x => x.value === old)) el.value = old; }
+}
+
+async function loadAudit() {
+  const p = new URLSearchParams({ limit: "150" });
+  if ($("#audit-op").value) p.set("op", $("#audit-op").value);
+  if ($("#audit-device").value.trim()) p.set("device", $("#audit-device").value.trim());
+  if ($("#audit-since").value) p.set("since", $("#audit-since").value);
+  const d = await api("/v1/admin/audit?" + p);
+  const es = d.entries || [];
+  $("#audit").innerHTML = es.length ? `<table><thead><tr><th>时间</th><th>操作</th><th>设备</th><th>路径</th><th>状态</th><th>耗时</th><th>IP</th><th>错误</th></tr></thead><tbody>${es.map(e => `<tr><td class="nowrap">${fmtTime(e.ts)}</td><td><span class="badge">${esc(e.op)}</span></td><td>${esc(e.device || "-")}</td><td class="path">${esc(e.path || e.endpoint)}</td><td><span class="badge ${e.status >= 400 ? "bad" : "ok"}">${esc(e.status)}</span></td><td>${esc(e.duration_ms)}ms</td><td class="mono">${esc(e.ip || "-")}</td><td class="path">${esc(e.error || "")}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">这个时间范围内没有审计记录</div>`;
+}
+
+async function loadEvents() {
+  const v = $("#event-vault").value;
+  if (!v) { $("#events").innerHTML = `<div class="empty">还没有仓库</div>`; return; }
+  const p = new URLSearchParams({ vault: v, limit: "120" });
+  if ($("#event-op").value) p.set("op", $("#event-op").value);
+  const d = await api("/v1/admin/events?" + p);
+  const es = (d.vaults && d.vaults[v] && d.vaults[v].entries) || [];
+  $("#events").innerHTML = es.length ? `<table><thead><tr><th>时间</th><th>rev</th><th>操作</th><th>设备</th><th>路径</th></tr></thead><tbody>${es.map(e => `<tr><td>${fmtTime(e.ts)}</td><td class="mono">${esc(e.rev)}</td><td><span class="badge">${esc(e.op)}</span></td><td>${esc(e.device || "-")}</td><td class="path">${esc(e.path)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">没有事件</div>`;
+}
+
+async function loadDeleted() {
+  const v = $("#deleted-vault").value;
+  if (!v) { $("#deleted").innerHTML = `<div class="empty">还没有仓库</div>`; return; }
+  const d = await api("/v1/admin/deleted?vault=" + encodeURIComponent(v));
+  const es = (d.vaults && d.vaults[v] && d.vaults[v].entries) || [];
+  $("#deleted").innerHTML = es.length ? `<table><thead><tr><th>路径</th><th>类型</th><th>大小</th><th>删除设备</th><th>时间</th><th></th></tr></thead><tbody>${es.map(e => `<tr><td class="path">${esc(e.path)}</td><td>${e.dir ? "目录" : "文件"}</td><td>${e.dir ? "-" : fmtBytes(e.size)}</td><td>${esc(e.device || "-")}</td><td>${fmtTime(e.updated)}</td><td><button class="secondary restore-one" data-path="${esc(e.path)}" data-hash="${esc(e.hash || "")}" data-dir="${e.dir ? "1" : "0"}">恢复</button></td></tr>`).join("")}</tbody></table>` : `<div class="empty">没有墓碑</div>`;
+}
+
+async function loadAll() {
+  if (!token()) { setStatus("请先填服务端管理令牌（systemd 里的 -token）"); return; }
+  localStorage.setItem("obsync_admin_token", token());
+  setStatus("加载中…");
+  try {
+    const o = await api("/v1/admin/overview");
+    renderOverview(o);
+    await Promise.all([loadAudit(), loadEvents(), loadDeleted()]);
+    setStatus("已更新 · " + new Date().toLocaleTimeString());
+  } catch (e) { setStatus("加载失败：" + e.message); toast(e.message, true); }
+}
+
+$("#token").value = localStorage.getItem("obsync_admin_token") || "";
+$("#load").onclick = loadAll;
+$("#audit-refresh").onclick = () => loadAudit().catch(e => toast(e.message, true));
+$("#event-refresh").onclick = () => loadEvents().catch(e => toast(e.message, true));
+$("#deleted-refresh").onclick = () => loadDeleted().catch(e => toast(e.message, true));
+$("#event-vault").onchange = () => loadEvents().catch(e => toast(e.message, true));
+$("#deleted-vault").onchange = () => loadDeleted().catch(e => toast(e.message, true));
+$("#auto").onchange = () => { if (autoTimer) clearInterval(autoTimer); autoTimer = null; if ($("#auto").checked) autoTimer = setInterval(loadAll, 15000); };
+
+$("#deleted").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest(".restore-one"); if (!btn) return;
+  if (!confirm("恢复这个条目？\n" + btn.dataset.path)) return;
+  btn.disabled = true;
+  try {
+    const dir = btn.dataset.dir === "1";
+    if (dir) await api("/v1/restore", { method: "POST", body: JSON.stringify({ vault: $("#deleted-vault").value, path: btn.dataset.path, device: "ops-ui", dir: true }) });
+    else await api("/v1/restore", { method: "POST", body: JSON.stringify({ vault: $("#deleted-vault").value, path: btn.dataset.path, device: "ops-ui", hash: btn.dataset.hash }) });
+    toast("已恢复");
+    await loadAll();
+  } catch (e) { toast(e.message, true); btn.disabled = false; }
+});
+
+$("#restore-all").onclick = async () => {
+  const v = $("#deleted-vault").value; if (!v) return;
+  const n = prompt("这会恢复该仓库所有墓碑。输入 RESTORE 确认：", "");
+  if (n !== "RESTORE") return;
+  const btn = $("#restore-all"); btn.disabled = true;
+  try {
+    const d = await api("/v1/admin/restore-deleted", { method: "POST", body: JSON.stringify({ vault: v, device: "ops-ui", confirm: "RESTORE" }) });
+    toast(`恢复 ${d.restored} 个，失败 ${d.failed} 个`);
+    await loadAll();
+  } catch (e) { toast(e.message, true); } finally { btn.disabled = false; }
+};
+
+if (token()) loadAll();
+</script>
+</body>
+</html>

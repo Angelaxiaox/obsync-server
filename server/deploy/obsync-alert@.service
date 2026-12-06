@@ -1,0 +1,7 @@
+[Unit]
+Description=obsync failure alert for %i
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/obsync-alert.sh %i

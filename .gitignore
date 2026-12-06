@@ -1,0 +1,10 @@
+dist/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.exe
+.env
+.sync-token.txt
+.DS_Store

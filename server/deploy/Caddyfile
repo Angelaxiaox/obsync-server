@@ -1,0 +1,7 @@
+# 同步服务的反向代理。Obsidian 的 requestUrl 走原生请求，不受浏览器 CORS 限制，
+# 所以这里不需要配任何 CORS 头。
+
+sync.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8787
+}

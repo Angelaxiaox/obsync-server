@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""obsync 运维命令行：直接查服务端审计/事件/墓碑，不依赖网页。
+
+用法：
+  obsync-admin overview
+  obsync-admin audit --since 24h --op delete --device iphone --limit 100
+  obsync-admin events --vault it-notes --op delete --limit 100
+  obsync-admin deleted --vault it-notes
+  obsync-admin restore-deleted --vault it-notes --yes
+
+令牌默认从 /etc/obsync/token 读取，也可用 OBSYNC_TOKEN 覆盖；
+旧部署仍把令牌写在 systemd unit 的 -token 里时也能兜底读取。
+服务地址默认 http://127.0.0.1:8787，可用 OBSYNC_URL 覆盖。
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TOKEN_FILE = "/etc/obsync/token"
+UNIT = "/etc/systemd/system/obsync.service"
+
+
+def token():
+    if os.environ.get("OBSYNC_TOKEN"):
+        return os.environ["OBSYNC_TOKEN"].strip()
+    # 新部署：令牌只在文件里（unit 用 -token-file，argv 中看不到）。
+    try:
+        with open(TOKEN_FILE, encoding="utf-8") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except OSError:
+        pass
+    # 兼容旧部署：unit 的 -token 参数。
+    try:
+        text = open(UNIT, encoding="utf-8").read()
+        m = re.search(r"-token\s+(\S+)", text)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    sys.exit("找不到管理令牌：请设置 OBSYNC_TOKEN 或确认 " + TOKEN_FILE)
+
+
+def call(path, params=None, body=None):
+    base = os.environ.get("OBSYNC_URL", "http://127.0.0.1:8787").rstrip("/")
+    url = base + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+    data = None
+    headers = {"X-Sync-Token": token()}
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"HTTP {e.code}: {e.read().decode(errors='replace')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="obsync 运维命令行")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("overview")
+
+    a = sub.add_parser("audit")
+    a.add_argument("--vault")
+    a.add_argument("--op")
+    a.add_argument("--device")
+    a.add_argument("--path")
+    a.add_argument("--since", default="24h")
+    a.add_argument("--limit", default="100")
+    a.add_argument("--status")
+
+    e = sub.add_parser("events")
+    e.add_argument("--vault")
+    e.add_argument("--op")
+    e.add_argument("--device")
+    e.add_argument("--limit", default="100")
+
+    d = sub.add_parser("deleted")
+    d.add_argument("--vault")
+
+    r = sub.add_parser("restore-deleted")
+    r.add_argument("--vault", required=True)
+    r.add_argument("--device", default="ops-cli")
+    r.add_argument("--yes", action="store_true")
+
+    args = ap.parse_args()
+    if args.cmd == "overview":
+        out = call("/v1/admin/overview")
+    elif args.cmd == "audit":
+        out = call("/v1/admin/audit", {
+            "vault": args.vault, "op": args.op, "device": args.device,
+            "path": args.path, "since": args.since, "limit": args.limit, "status": args.status,
+        })
+    elif args.cmd == "events":
+        out = call("/v1/admin/events", {
+            "vault": args.vault, "op": args.op, "device": args.device, "limit": args.limit,
+        })
+    elif args.cmd == "deleted":
+        out = call("/v1/admin/deleted", {"vault": args.vault})
+    else:
+        if not args.yes:
+            sys.exit("这会恢复该仓库所有墓碑，确认请加 --yes")
+        out = call("/v1/admin/restore-deleted", body={
+            "vault": args.vault, "device": args.device, "confirm": "RESTORE",
+        })
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
