@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // nowMs 返回毫秒时间戳。Head.Mtime / PutResult.Mtime 一律用毫秒，
@@ -534,6 +535,11 @@ func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	// 文本统一成 LF/无 BOM 再入库：否则 Windows/iOS 的换行差异会改变哈希，
+	// 每次同步都被当成“内容改了”，轻则全库重传，重则生成一堆假冲突副本。
+	if !isBinary(content) && utf8.Valid(content) {
+		content = normalizeText(content)
+	}
 	inHash := hashBytes(content)
 	head := v.heads[p]
 	now := time.Now().Unix()
@@ -666,33 +672,25 @@ func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int
 			Content: merged, Mtime: mtime}, v.save()
 	}
 
-	// 5. 真冲突：带标记的合并结果作为服务端新版本，另外把上传内容原样留一份
-	mHash := hashBytes(merged)
-	if err := v.putBlob(mHash, merged); err != nil {
-		return PutResult{}, err
-	}
+	// 5. 真冲突：主文件保留远端干净版，上传内容原样留一份副本。
+	// 不把带 <<<<<<< 的合并稿写回主文件：主文件必须始终是可读的干净内容，
+	// 本地改动只出现在 (conflict ...) 副本里，客户端可以从副本恢复。
 	if err := v.putBlob(inHash, content); err != nil {
 		return PutResult{}, err
 	}
 	cp := v.uniqueConflictName(p, device, time.Now(), inHash)
-	mtime = nowMs()
 	v.rev++
 
-	v.setHead(&Head{Path: p, Hash: mHash, Size: int64(len(merged)),
-		Mtime: mtime, Rev: v.rev, Device: device, Updated: now})
 	v.setHead(&Head{Path: cp, Hash: inHash, Size: int64(len(content)),
 		Mtime: nowMs(), Rev: v.rev, Device: device, Updated: now})
-
-	v.appendVersion(Version{Rev: v.rev, Path: p, Hash: mHash, Size: int64(len(merged)),
-		Device: device, Op: "conflict-merge", Prev: head.Hash, Ts: now})
 	v.appendVersion(Version{Rev: v.rev, Path: cp, Hash: inHash, Size: int64(len(content)),
 		Device: device, Op: "conflict-copy", Ts: now})
 
 	v.logEvent(map[string]any{"rev": v.rev, "op": "conflict", "path": p,
 		"conflict_path": cp, "segments": conflicts, "device": device, "ts": now})
 
-	return PutResult{Status: "conflict", Path: p, Hash: mHash, Rev: v.rev,
-		Content: merged, ConflictPath: cp, Mtime: mtime,
+	return PutResult{Status: "conflict", Path: p, Hash: head.Hash, Rev: v.rev,
+		Content: headBlob, ConflictPath: cp, Mtime: head.Mtime,
 		OursHash: head.Hash, TheirsHash: inHash}, v.save()
 }
 
@@ -700,12 +698,57 @@ func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int
 // 干净快进/新建时直接把临时文件复制进 blob 目录，不再整份读进内存。
 // 只有真正需要三方合并时才退回 PutFile（读入正文）。
 func (v *Vault) PutFileFromPath(p, device, base, src string, size, mtime int64) (PutResult, error) {
+	st, err := os.Stat(src)
+	if err != nil {
+		return PutResult{}, err
+	}
+	if size > 0 && st.Size() != size {
+		return PutResult{}, fmt.Errorf("上传内容大小不一致：声明 %d，实际 %d", size, st.Size())
+	}
+	// 只读前 8KB 判断二进制，避免为了归一化把几十 MB 的 PDF/图片整份读进内存
+	isBin := false
+	if f, err := os.Open(src); err == nil {
+		head := make([]byte, 8192)
+		n, _ := io.ReadFull(f, head)
+		f.Close()
+		isBin = isBinary(head[:n])
+	}
+	// 文本和 PutFile 走同一套归一化，避免分块上传绕过换行/BOM 处理
+	if !isBin {
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			return PutResult{}, err
+		}
+		if !utf8.Valid(raw) {
+			isBin = true
+		} else {
+			norm := normalizeText(raw)
+			tmp, err := os.CreateTemp("", "obsync-norm-*")
+			if err != nil {
+				return PutResult{}, err
+			}
+			tmpName := tmp.Name()
+			defer os.Remove(tmpName)
+			if _, err := tmp.Write(norm); err != nil {
+				tmp.Close()
+				return PutResult{}, err
+			}
+			if err := tmp.Close(); err != nil {
+				return PutResult{}, err
+			}
+			src = tmpName
+			size = int64(len(norm))
+		}
+	}
+	if isBin {
+		size = st.Size()
+	}
 	inHash, n, err := hashFile(src)
 	if err != nil {
 		return PutResult{}, err
 	}
 	if size > 0 && n != size {
-		return PutResult{}, fmt.Errorf("上传内容大小不一致：声明 %d，实际 %d", size, n)
+		return PutResult{}, fmt.Errorf("归一化后大小不一致：声明 %d，实际 %d", size, n)
 	}
 
 	v.mu.Lock()

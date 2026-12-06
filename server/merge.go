@@ -23,9 +23,35 @@ func isBinary(b []byte) bool {
 	return bytes.IndexByte(b[:n], 0) >= 0
 }
 
+// normalizeText 把跨平台差异抹平：去掉行首 BOM，CRLF/CR 统一为 LF。
+// 只对文本调用；二进制不能走这里，否则会改坏内容。
+func normalizeText(b []byte) []byte {
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+	b = bytes.ReplaceAll(b, []byte("\r"), []byte("\n"))
+	return b
+}
+
 // threeWayMerge 以 base 为共同祖先，把 ours（服务端当前）和 theirs（客户端上传）合并。
 // 返回合并内容与冲突段数；err 非空表示没法合并（git 不在 PATH、超时、或 git 自身报错）。
 func threeWayMerge(ours, base, theirs []byte) ([]byte, int, error) {
+	// 跨 Windows/iOS 的 CRLF/LF、BOM 差异不是内容修改；先归一化再合并。
+	// 调用方在 store.go 里已排除二进制，这里只处理文本。
+	ours = normalizeText(ours)
+	base = normalizeText(base)
+	theirs = normalizeText(theirs)
+
+	// 纯换行/纯 BOM 差异直接走快路径，不产生冲突段。
+	if bytes.Equal(theirs, base) {
+		return ours, 0, nil
+	}
+	if bytes.Equal(ours, base) {
+		return theirs, 0, nil
+	}
+	if bytes.Equal(theirs, ours) {
+		return ours, 0, nil
+	}
+
 	dir, err := os.MkdirTemp("", "obsync-merge-")
 	if err != nil {
 		return nil, 0, err
