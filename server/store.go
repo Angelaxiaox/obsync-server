@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -549,7 +550,16 @@ func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int
 		return PutResult{}, ErrTypeConflict
 	}
 
-	// 1. 服务端没有这个文件（或已被删除）：直接建立
+	// 1. 墓碑保护：旧设备带着删除前的那一版回来，不能复活。
+	//    base == 墓碑 hash 说明客户端是基于“被删掉的那版”在改/重传；
+	//    内容等于墓碑本体也一样。返回 deleted-remotely，由客户端跟随删除或留本地副本。
+	if head != nil && head.Deleted && head.Hash != "" &&
+		(base == head.Hash || head.Hash == inHash) {
+		return PutResult{Status: "deleted-remotely", Path: p, Hash: head.Hash,
+			Rev: head.Rev, Mtime: head.Mtime}, nil
+	}
+
+	// 2. 服务端没有这个文件（或删除后由用户显式重建）：直接建立
 	if head == nil || head.Deleted {
 		if err := v.putBlob(inHash, content); err != nil {
 			return PutResult{}, err
@@ -759,6 +769,16 @@ func (v *Vault) PutFileFromPath(p, device, base, src string, size, mtime int64) 
 	if head != nil && !head.Deleted && head.Dir {
 		v.mu.Unlock()
 		return PutResult{}, ErrTypeConflict
+	}
+
+	// 与 PutFile 一致：墓碑保护，旧设备不能靠重传复活已删除文件。
+	// 改名的墓碑 Hash 为空，不能拿空 base 去拦用户新建的同名文件。
+	if head != nil && head.Deleted && head.Hash != "" &&
+		(base == head.Hash || head.Hash == inHash) {
+		res := PutResult{Status: "deleted-remotely", Path: p, Hash: head.Hash,
+			Rev: head.Rev, Mtime: head.Mtime}
+		v.mu.Unlock()
+		return res, nil
 	}
 
 	if head == nil || head.Deleted {
@@ -1176,6 +1196,85 @@ func (v *Vault) Rename(from, to, device string) (PutResult, error) {
 }
 
 // Deleted 返回还在保留期内的已删除条目，供客户端“最近删除”面板恢复。
+// conflictCopyRe 只认服务端自己生成的冲突副本名：
+// "笔记 (conflict iphone 20261206-221256).md" 或带重名序号的 "-2"。
+var conflictCopyRe = regexp.MustCompile(`^(.*) \(conflict [^/]+ [0-9]{8}-[0-9]{6}(?:-[0-9]+)?\)(\.[^.]+)?$`)
+
+// ConflictMainPath 从冲突副本路径还原主文件路径；不是冲突副本返回 false。
+func ConflictMainPath(p string) (string, bool) {
+	dir := path.Dir(p)
+	if dir == "." {
+		dir = ""
+	}
+	m := conflictCopyRe.FindStringSubmatch(path.Base(p))
+	if m == nil {
+		return "", false
+	}
+	main := m[1] + m[2]
+	if dir != "" {
+		main = dir + "/" + main
+	}
+	return main, true
+}
+
+// CleanupExactConflictCopies 找出“内容与主文件完全相同”的冲突副本。
+// apply=false 只扫描；apply=true 立墓碑并一次落盘。内容不同、主文件缺失/已删、
+// 以及嵌套冲突副本一律保留，交给用户判断。
+func (v *Vault) CleanupExactConflictCopies(device string, apply bool) (found, removed, kept int, samples []string, err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	live := make(map[string]*Head, len(v.heads))
+	for p, h := range v.heads {
+		if h != nil && !h.Deleted {
+			live[p] = h
+		}
+	}
+	now := time.Now().Unix()
+	for p, h := range v.heads {
+		if h == nil || h.Deleted || h.Dir || h.Hash == "" {
+			continue
+		}
+		mainPath, ok := ConflictMainPath(p)
+		if !ok {
+			continue
+		}
+		// 主文件本身也是冲突副本时不级联清理，避免一次删掉一串
+		if _, nested := ConflictMainPath(mainPath); nested {
+			kept++
+			continue
+		}
+		main := live[mainPath]
+		if main == nil || main.Deleted || main.Dir || main.Hash == "" {
+			kept++
+			continue
+		}
+		if main.Hash != h.Hash {
+			kept++
+			continue
+		}
+		found++
+		if len(samples) < 20 {
+			samples = append(samples, p)
+		}
+		if !apply {
+			continue
+		}
+		v.rev++
+		v.setHead(&Head{Path: p, Hash: h.Hash, Size: h.Size, Mtime: nowMs(),
+			Rev: v.rev, Deleted: true, Device: device, Updated: now})
+		v.appendVersion(Version{Rev: v.rev, Path: p, Hash: h.Hash, Size: h.Size,
+			Device: device, Op: "cleanup-conflict", Prev: h.Hash, Ts: now})
+		v.logEvent(map[string]any{"rev": v.rev, "op": "cleanup-conflict", "path": p,
+			"hash": h.Hash, "device": device, "ts": now})
+		removed++
+	}
+	if removed > 0 {
+		err = v.save()
+	}
+	return
+}
+
 func (v *Vault) Deleted() []*Head {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -1316,18 +1415,24 @@ func (v *Vault) GC(days, baseDays int) (removedFiles int, removedBytes int64, er
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	cutoff := time.Now().AddDate(0, 0, -days).Unix()
 	if baseDays < days {
 		baseDays = days
 	}
 	baseCutoff := time.Now().AddDate(0, 0, -baseDays).Unix()
+	// 墓碑至少保留一年：墓碑一旦删掉，旧设备拿旧稿回来会被当成“新建文件”，
+	// 直接把删除复活。墓碑本身只有几百字节，不值得为这点空间冒这个风险。
+	tombDays := days
+	if tombDays < 365 {
+		tombDays = 365
+	}
+	tombCutoff := time.Now().AddDate(0, 0, -tombDays).Unix()
 
 	// 0. 顺手清掉过期的半截上传
 	v.cleanupUploads()
 
-	// 1. 墓碑过期后从索引里移除（只按 gc-days）
+	// 1. 墓碑过期后从索引里移除（至少保留一年，见上面的 tombCutoff）
 	for p, h := range v.heads {
-		if h.Deleted && h.Updated < cutoff {
+		if h.Deleted && h.Updated < tombCutoff {
 			v.delHead(p)
 		}
 	}

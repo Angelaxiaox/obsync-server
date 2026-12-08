@@ -34,6 +34,26 @@ obsync 的部署模板：systemd、nginx、Caddy、每日备份、失败告警�
    /opt/obsync/deploy-070.sh -c obsync-linux-amd64.sha256 obsync-linux-amd64
    ```
 
+## 清理重复冲突副本（v0.11.5+）
+
+历史上冲突风暴可能留下大量 `笔记 (conflict 设备 时间).md`。**不要**见到 `(conflict …)` 就批量删：内容不同的副本可能是唯一一份改动。
+
+离线清理只处理“内容与主文件完全相同”的副本，内容不同或主文件缺失的会保留：
+
+```bash
+sudo systemctl stop obsync
+
+# 先 dry-run，只看数量和样例
+sudo -u obsync /opt/obsync/obsync -data /var/lib/obsync -cleanup-conflicts
+
+# 确认后真正立墓碑；客户端下次拉取会删除这些副本
+sudo -u obsync /opt/obsync/obsync -data /var/lib/obsync -cleanup-conflicts -cleanup-apply
+
+sudo systemctl start obsync
+```
+
+必须先停服务：运行中的进程会把索引缓存在内存里，两个进程同时写同一个库会互相覆盖。
+
 ## 文件
 
 | 文件 | 用途 |
@@ -62,7 +82,7 @@ unit 里用到的参数需要服务端支持：
 
 - `-token-file`：从文件读令牌（必需；unit 不再用 `-token`）
 - `-max-file-mb 64`：与 nginx `client_max_body_size 64m` 对齐
-- `-addr`、`-data`、`-gc-days`、`-base-days`、`-min-free-mb`、`-audit-days`、`-backup-dir`、`-bulk-delete-limit`、`-bulk-delete-window`
+- `-addr`、`-data`、`-gc-days`、`-base-days`、`-min-free-mb`、`-audit-days`、`-backup-dir`、`-bulk-delete-limit`、`-bulk-delete-window`；`-cleanup-conflicts` / `-cleanup-apply` 是离线维护命令，不写进 unit
 - `-no-auth` 只用于本机调试，unit 不使用
 
 ## 权限

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -29,7 +30,19 @@ func main() {
 	auditDays := flag.Int("audit-days", 90, "HTTP 审计记录保留天数，0 表示不自动清理")
 	backupDir := flag.String("backup-dir", "/var/backups/obsync", "备份目录，用于运维面板显示最近备份")
 	allowConfigPaths := flag.Bool("allow-config-paths", false, "允许同步 .obsidian/、.trash/ 等配置目录（默认禁止，避免把插件 data.json 里的令牌当笔记传上来）")
+	cleanupConflicts := flag.Bool("cleanup-conflicts", false, "离线清理内容与主文件完全相同的冲突副本，然后退出（请先停服务）")
+	cleanupApply := flag.Bool("cleanup-apply", false, "配合 -cleanup-conflicts：真正立墓碑；不加只做 dry-run")
 	flag.Parse()
+
+	if *cleanupConflicts {
+		abs, err := filepath.Abs(*data)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("注意：请先停止 obsync 服务，避免和运行中的进程同时写索引。")
+		runCleanupConflicts(abs, *cleanupApply)
+		return
+	}
 
 	// 令牌：优先 -token-file；空令牌不再默认放行，必须显式 -no-auth。
 	tok := strings.TrimSpace(*token)
