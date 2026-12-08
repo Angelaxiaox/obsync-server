@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -50,6 +51,19 @@ func validID(id string) bool {
 		}
 	}
 	return true
+}
+
+// uploadLock 返回某次上传专属的互斥锁。chunk 和 finish 都拿同一把：
+// 最后一个分片还没落盘时 finish 不能去校验半截文件；不同上传之间互不阻塞。
+func (s *Server) uploadLock(id string) *sync.Mutex {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	mu := s.uploadLocks[id]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.uploadLocks[id] = mu
+	}
+	return mu
 }
 
 func fileSizeOf(p string) int64 {
@@ -218,25 +232,25 @@ func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
-	s.uploadAppendMu.Lock()
+	// 只锁这一次上传：offset 校验和追加写必须原子，但慢客户端不能卡住别人的上传
+	mu := s.uploadLock(id)
+	mu.Lock()
+	defer mu.Unlock()
 	dataPath := filepath.Join(dir, "data.bin")
 	cur := fileSizeOf(dataPath)
 	off, err := strconv.ParseInt(q.Get("offset"), 10, 64)
 	if err != nil || off != cur {
-		s.uploadAppendMu.Unlock()
 		writeJSON(w, 409, map[string]any{"error": "offset 不匹配", "offset": cur})
 		return
 	}
 	f, err := os.OpenFile(dataPath, os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
-		s.uploadAppendMu.Unlock()
 		log.Printf("打开上传会话文件失败 %s: %v", dataPath, err)
 		fail(w, 500, "写入失败，请查看服务器日志")
 		return
 	}
 	n, cpErr := io.Copy(f, r.Body)
 	closeErr := f.Close()
-	s.uploadAppendMu.Unlock()
 	if cpErr != nil {
 		fail(w, 500, "写入失败: "+cpErr.Error())
 		return
@@ -281,6 +295,10 @@ func (s *Server) handleUploadFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dir := filepath.Join(v.uploadsDir(), req.ID)
+	// 与 chunk 共用同一把锁：最后一个分片还在追加时，finish 不能按半截内容校验
+	mu := s.uploadLock(req.ID)
+	mu.Lock()
+	defer mu.Unlock()
 	// 幂等：上一次 finish 已经成功但响应丢了，直接把当时的结果再回一遍
 	if raw, err := os.ReadFile(filepath.Join(dir, "result.json")); err == nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -384,6 +402,9 @@ func (s *Server) handleUploadAbort(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	mu := s.uploadLock(id)
+	mu.Lock()
+	defer mu.Unlock()
 	os.RemoveAll(filepath.Join(v.uploadsDir(), id))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

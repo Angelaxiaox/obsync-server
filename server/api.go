@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const serverVersion = "0.11.5"
+const serverVersion = "0.11.6"
 
 type Server struct {
 	dataDir   string
@@ -53,8 +53,9 @@ type Server struct {
 	noAuth bool
 	/** 是否允许同步 .obsidian/.trash 这类配置目录，默认禁止 */
 	allowConfigPaths bool
-	/** 分块上传的追加写串行化：同一时刻只允许一个 chunk 落盘，避免 offset 竞争 */
-	uploadAppendMu sync.Mutex
+	/** 分块上传按 upload id 串行化：chunk 与 finish 必须互斥，但不能互相阻塞不同上传 */
+	uploadMu    sync.Mutex
+	uploadLocks map[string]*sync.Mutex
 }
 
 type deleteWindow struct {
@@ -63,7 +64,7 @@ type deleteWindow struct {
 }
 
 func NewServer(dataDir, token string) *Server {
-	s := &Server{dataDir: dataDir, token: token, startAt: time.Now(), vaults: map[string]*Vault{}, rates: map[string]*rateBucket{}, deleteBurst: map[string]*deleteWindow{}, mainDevices: map[string]*SeenDevice{}}
+	s := &Server{dataDir: dataDir, token: token, startAt: time.Now(), vaults: map[string]*Vault{}, rates: map[string]*rateBucket{}, deleteBurst: map[string]*deleteWindow{}, mainDevices: map[string]*SeenDevice{}, uploadLocks: map[string]*sync.Mutex{}}
 	s.loadTokens()
 	s.loadMainDevices()
 	return s
@@ -164,8 +165,11 @@ func (s *Server) safePathForWrite(p string) bool {
 		return true
 	}
 	low := strings.ToLower(p)
-	for _, prefix := range []string{".obsidian", ".trash", ".git"} {
-		if low == prefix || strings.HasPrefix(low, prefix+"/") {
+	// 按路径段判断：foo/.obsidian/data.json 这种嵌套配置目录也必须挡住，
+	// 否则客户端排除项被改掉后，令牌等敏感文件会被当普通笔记同步
+	for _, seg := range strings.Split(low, "/") {
+		switch seg {
+		case ".obsidian", ".trash", ".git":
 			return false
 		}
 	}
@@ -743,6 +747,11 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	fromHash, toHash := q.Get("from"), q.Get("to")
 	if fromHash == "" || toHash == "" {
 		fail(w, 400, "from / to 都要给")
+		return
+	}
+	// 先校验格式再拼 blob 路径：否则 ../../ 之类的值会被 BlobPath 用来做 Stat 探测
+	if !validHash(fromHash) || !validHash(toHash) {
+		fail(w, 400, "hash 不合法")
 		return
 	}
 	// 两个几百 MB 的 blob 一起丢给 git diff 会把 1.5G 的机器打爆，先挡住。
