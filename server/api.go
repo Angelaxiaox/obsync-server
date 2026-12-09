@@ -868,10 +868,14 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	cp := ""
 	if strings.TrimSpace(req.ConflictPath) != "" {
-		// 冲突副本路径也走一遍规范化，避免任意路径被顺手立墓碑。
+		// 冲突副本路径也走一遍规范化和写路径校验，避免任意路径被顺手立墓碑。
 		cp, err = normalizePath(req.ConflictPath)
 		if err != nil {
 			fail(w, 400, "conflict_path 不合法: "+err.Error())
+			return
+		}
+		if !s.safePathForWrite(cp) {
+			fail(w, 400, "冲突副本目录不允许同步（.obsidian/.trash/.git）")
 			return
 		}
 	}

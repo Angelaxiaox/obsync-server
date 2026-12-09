@@ -410,7 +410,8 @@ func (v *Vault) getBlob(hash string) ([]byte, error) {
 // normalizePath 统一成 POSIX 风格、无前导斜杠，并挡掉穿越与控制字符
 func normalizePath(p string) (string, error) {
 	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
-	p = strings.TrimPrefix(p, "/")
+	// 前导斜杠全部去掉：只去一个会把 //foo 留成 /foo，生成不一致的 head 路径
+	p = strings.TrimLeft(p, "/")
 	// 控制字符（尤其 NUL）在 JSON、文件系统、客户端里行为不一致，直接拒绝
 	for _, r := range p {
 		if r < 0x20 || r == 0x7f {
@@ -1151,7 +1152,6 @@ func (v *Vault) Rename(from, to, device string) (PutResult, error) {
 	}
 
 	now := time.Now().Unix()
-	v.rev++
 
 	if head.Dir {
 		prefix := from + "/"
@@ -1172,6 +1172,8 @@ func (v *Vault) Rename(from, to, device string) (PutResult, error) {
 			children = append(children, child{from: p, to: np, h: *ch})
 		}
 
+		// 所有子项冲突都确认完再推进 rev：中途返回不能留下 rev 空洞
+		v.rev++
 		v.setHead(&Head{Path: to, Dir: true, Rev: v.rev, Device: device, Updated: now})
 		// 旧路径留墓碑，其它设备才知道要把本地目录/文件删掉
 		v.setHead(&Head{Path: from, Deleted: true, Dir: true, Rev: v.rev, Device: device, Updated: now})
@@ -1197,6 +1199,7 @@ func (v *Vault) Rename(from, to, device string) (PutResult, error) {
 		return PutResult{Status: "moved", Path: to, Rev: v.rev, MovedFrom: from}, v.save()
 	}
 
+	v.rev++
 	v.setHead(&Head{
 		Path: to, Hash: head.Hash, Size: head.Size, Mtime: head.Mtime,
 		Rev: v.rev, Dir: false, Device: device, Updated: now,

@@ -66,6 +66,13 @@ func (s *Server) uploadLock(id string) *sync.Mutex {
 	return mu
 }
 
+// releaseUploadLock 在会话结束后释放锁对象；只释放本会话，别的上传不受影响。
+func (s *Server) releaseUploadLock(id string) {
+	s.uploadMu.Lock()
+	delete(s.uploadLocks, id)
+	s.uploadMu.Unlock()
+}
+
 func fileSizeOf(p string) int64 {
 	st, err := os.Stat(p)
 	if err != nil {
@@ -298,7 +305,10 @@ func (s *Server) handleUploadFinish(w http.ResponseWriter, r *http.Request) {
 	// 与 chunk 共用同一把锁：最后一个分片还在追加时，finish 不能按半截内容校验
 	mu := s.uploadLock(req.ID)
 	mu.Lock()
-	defer mu.Unlock()
+	defer func() {
+		mu.Unlock()
+		s.releaseUploadLock(req.ID)
+	}()
 	// 幂等：上一次 finish 已经成功但响应丢了，直接把当时的结果再回一遍
 	if raw, err := os.ReadFile(filepath.Join(dir, "result.json")); err == nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -404,7 +414,10 @@ func (s *Server) handleUploadAbort(w http.ResponseWriter, r *http.Request) {
 	}
 	mu := s.uploadLock(id)
 	mu.Lock()
-	defer mu.Unlock()
+	defer func() {
+		mu.Unlock()
+		s.releaseUploadLock(id)
+	}()
 	os.RemoveAll(filepath.Join(v.uploadsDir(), id))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
