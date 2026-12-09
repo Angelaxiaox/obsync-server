@@ -966,10 +966,29 @@ func (v *Vault) Resolve(p, device, hash, conflictPath string) (PutResult, error)
 	if head != nil && !head.Deleted && head.Dir {
 		return PutResult{}, fmt.Errorf("这个路径是目录，不能作为文件解决冲突")
 	}
-	// 选中的就是当前 head：已经是目标状态，不 bump rev、不写历史
+	// 选中的就是当前 head：主文件不动，但冲突副本仍要清掉。
+	// 否则客户端下一轮把副本重新拉回来，用户看到的就是“解决了又出现”。
 	if head != nil && !head.Deleted && hash == head.Hash {
-		return PutResult{Status: "kept", Path: p, Hash: head.Hash, Rev: head.Rev,
-			Mtime: head.Mtime}, nil
+		if conflictPath == "" || conflictPath == p {
+			return PutResult{Status: "kept", Path: p, Hash: head.Hash, Rev: head.Rev,
+				Mtime: head.Mtime}, nil
+		}
+		cp := v.heads[conflictPath]
+		if cp == nil || cp.Deleted || cp.Dir {
+			return PutResult{Status: "kept", Path: p, Hash: head.Hash, Rev: head.Rev,
+				Mtime: head.Mtime}, nil
+		}
+		now := time.Now().Unix()
+		mtime := nowMs()
+		v.rev++
+		v.setHead(&Head{Path: conflictPath, Deleted: true, Dir: false,
+			Rev: v.rev, Device: device, Updated: now, Mtime: mtime})
+		v.appendVersion(Version{Rev: v.rev, Path: conflictPath, Hash: cp.Hash, Size: cp.Size,
+			Device: device, Op: "resolve-cleanup", Prev: cp.Hash, Ts: now})
+		v.logEvent(map[string]any{"rev": v.rev, "op": "resolve", "path": p, "hash": hash,
+			"conflict_path": conflictPath, "device": device, "ts": now})
+		return PutResult{Status: "resolved", Path: p, Hash: head.Hash, Rev: v.rev,
+			Mtime: head.Mtime}, v.save()
 	}
 
 	st, err := os.Stat(v.blobPath(hash))
