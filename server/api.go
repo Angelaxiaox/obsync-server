@@ -373,6 +373,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleted(w, r)
 	case "/v1/manifest":
 		s.handleManifest(w, r)
+	case "/v1/path-status":
+		s.handlePathStatus(w, r)
 	case "/v1/blob":
 		s.handleBlob(w, r)
 	case "/v1/versions":
@@ -670,6 +672,52 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"status": res.Status, "path": res.Path, "hash": res.Hash, "rev": res.Rev,
+	})
+}
+
+// 一次查询路径上限。推断删除核对通常几十条，2048 足够且挡住整库当路径丢上来。
+const maxPathStatusPaths = 2048
+
+type pathStatusReq struct {
+	Vault string   `json:"vault"`
+	Paths []string `json:"paths"`
+}
+
+// handlePathStatus 按路径批量返回 live / deleted / absent，并附带该前缀下
+// 是否还有存活子文件。只读，给客户端替代 GET /v1/manifest?since=0 做局部核对。
+func (s *Server) handlePathStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, 405, "只支持 POST")
+		return
+	}
+	var req pathStatusReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		fail(w, 400, "请求体解析失败")
+		return
+	}
+	if len(req.Paths) > maxPathStatusPaths {
+		fail(w, 400, "一次最多查询 "+strconv.Itoa(maxPathStatusPaths)+" 条路径")
+		return
+	}
+	norm := make([]string, 0, len(req.Paths))
+	for _, raw := range req.Paths {
+		p, err := normalizePath(raw)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		norm = append(norm, p)
+	}
+	v, err := s.vault(req.Vault)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	rev, epoch, entries := v.PathStatus(norm)
+	writeJSON(w, 200, map[string]any{
+		"rev":         rev,
+		"vault_epoch": epoch,
+		"entries":     entries,
 	})
 }
 
