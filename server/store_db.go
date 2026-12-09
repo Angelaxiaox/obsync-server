@@ -260,6 +260,19 @@ func (m *metaDB) loadHeads(v *Vault) error {
 	return rows.Err()
 }
 
+// getMeta 读 meta 表的任意键；不存在或出错返回空串
+func (m *metaDB) getMeta(k string) string {
+	var v string
+	_ = m.db.QueryRow(`SELECT v FROM meta WHERE k=?`, k).Scan(&v)
+	return v
+}
+
+// setMeta 写 meta 表的任意键（epoch / min_visible_rev 等）
+func (m *metaDB) setMeta(k, v string) error {
+	_, err := m.db.Exec(`INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)`, k, v)
+	return err
+}
+
 // commit 一次事务写完：变更的 heads、删掉的 heads、版本链、事件、rev
 func (m *metaDB) commit(rev int64, ups []*Head, dels []string, vers []Version, events []map[string]any) error {
 	tx, err := m.db.Begin()

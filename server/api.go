@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const serverVersion = "0.11.7"
+const serverVersion = "0.11.8"
 
 type Server struct {
 	dataDir   string
@@ -72,9 +72,11 @@ func NewServer(dataDir, token string) *Server {
 
 // allowBulkDelete 是服务端的第二道闸：即使客户端版本旧、没有本地保护，
 // 同一设备/IP 在窗口内也不能无限删。运维确认时客户端带 X-Bulk-Delete-Confirm 放行。
-func (s *Server) allowBulkDelete(device, ip, confirm string) bool {
+// 返回 (是否放行, 窗口内已用次数, 上限, 窗口秒数)，供 409 响应体展示
+func (s *Server) allowBulkDelete(device, ip, confirm string) (bool, int, int, int64) {
+	limit, window := s.bulkDeleteLimit, s.bulkDeleteWindow
 	if s.bulkDeleteLimit <= 0 || confirm == "1" {
-		return true
+		return true, 0, limit, window
 	}
 	key := device + "|" + ip
 	now := time.Now().Unix()
@@ -86,10 +88,10 @@ func (s *Server) allowBulkDelete(device, ip, confirm string) bool {
 		s.deleteBurst[key] = b
 	}
 	if b.count >= s.bulkDeleteLimit {
-		return false
+		return false, b.count, limit, window
 	}
 	b.count++
-	return true
+	return true, b.count, limit, window
 }
 
 // rateBucket 是一个很小的令牌桶：按分钟配置上限，按秒回填。
@@ -242,6 +244,7 @@ func (s *Server) health() map[string]any {
 		files, bytes := v.Stats()
 		vs = append(vs, map[string]any{
 			"name": n, "loaded": true, "rev": v.Rev(), "files": files, "bytes": bytes,
+			"epoch": v.Epoch(), "min_visible_rev": v.MinVisibleRev(),
 		})
 	}
 	out := map[string]any{
@@ -639,8 +642,15 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if !s.allowBulkDelete(req.Device, clientIP(r), r.Header.Get("X-Bulk-Delete-Confirm")) {
-		fail(w, 409, "批量删除保护：同一设备在短时间内删除过多条目，已中止；如确认要批量删除，请在插件设置里临时打开「允许批量删除（危险）」后重试")
+	if ok, used, limit, window := s.allowBulkDelete(req.Device, clientIP(r), r.Header.Get("X-Bulk-Delete-Confirm")); !ok {
+		// JSON 化 409：新客户端按 code 识别；error 保留原文案，旧客户端的正则仍可用
+		writeJSON(w, 409, map[string]any{
+			"code":           "batch-delete-protect",
+			"error":          "批量删除保护：同一设备在短时间内删除过多条目，已中止；如确认要批量删除，请在插件设置里临时打开「允许批量删除（危险）」后重试",
+			"window_seconds": window,
+			"limit":          limit,
+			"used":           used,
+		})
 		return
 	}
 	res, err := v.Delete(p, req.Device, req.Base)
@@ -680,7 +690,17 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		since = n
 	}
 	rev, entries := v.Manifest(since)
-	writeJSON(w, 200, map[string]any{"rev": rev, "entries": entries})
+	out := map[string]any{
+		"rev": rev, "entries": entries,
+		"vault_epoch":     v.Epoch(),
+		"min_visible_rev": v.MinVisibleRev(),
+	}
+	// since 低于墓碑可见性下限：增量可能漏掉已被 GC 的删除，要求客户端走只读全量核对。
+	// since=0 本来就是全量拉取，不触发该标记。HTTP 仍回 200，旧客户端忽略新字段。
+	if since > 0 && since < v.MinVisibleRev() {
+		out["full_required"] = true
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {

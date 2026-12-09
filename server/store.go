@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -64,6 +65,10 @@ type Version struct {
 type indexFile struct {
 	Rev   int64            `json:"rev"`
 	Heads map[string]*Head `json:"heads"`
+	// Epoch 是库实例标识：重建同名库时变化，客户端用它识别“换库”
+	Epoch string `json:"epoch,omitempty"`
+	// MinVisibleRev 是被 GC 移除墓碑的最大 rev；since 低于它的增量可能漏删除
+	MinVisibleRev int64 `json:"min_visible_rev,omitempty"`
 }
 
 type Vault struct {
@@ -71,6 +76,10 @@ type Vault struct {
 	dir   string
 	rev   int64
 	heads map[string]*Head
+
+	// epoch 库实例标识，加载后不变；minVisibleRev 墓碑可见性下限，GC 时单调前进
+	epoch         string
+	minVisibleRev int64
 
 	// db 是 SQLite 索引；为 nil 时退回老的 index.json 全量写模式
 	db *metaDB
@@ -123,6 +132,17 @@ func LoadVault(dir string) (*Vault, error) {
 			db.close()
 			return nil, e
 		}
+		v.epoch = db.getMeta("epoch")
+		if n, e := parseInt64(db.getMeta("min_visible_rev")); e == nil {
+			v.minVisibleRev = n
+		}
+		if v.epoch == "" {
+			v.epoch = newEpoch(dir)
+			if e := db.setMeta("epoch", v.epoch); e != nil {
+				db.close()
+				return nil, fmt.Errorf("写入 vault epoch 失败: %w", e)
+			}
+		}
 		return v, nil
 	} else {
 		// 只有原本没有 state.db 时才允许退回 index.json；openMeta 刚创建出来的
@@ -140,6 +160,10 @@ func LoadVault(dir string) (*Vault, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "index.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
+			v.epoch = newEpoch(dir)
+			if e := v.save(); e != nil {
+				return nil, fmt.Errorf("写入 vault epoch 失败: %w", e)
+			}
 			return v, nil
 		}
 		return nil, fmt.Errorf("读取 index.json 失败: %w", err)
@@ -152,6 +176,8 @@ func LoadVault(dir string) (*Vault, error) {
 		return nil, fmt.Errorf("index.json 损坏: %w", err)
 	}
 	v.rev = f.Rev
+	v.epoch = f.Epoch
+	v.minVisibleRev = f.MinVisibleRev
 	if f.Heads != nil {
 		v.heads = f.Heads
 	}
@@ -160,13 +186,19 @@ func LoadVault(dir string) (*Vault, error) {
 			h.Mtime = normalizeMtime(h.Mtime)
 		}
 	}
+	if v.epoch == "" {
+		v.epoch = newEpoch(dir)
+		if e := v.save(); e != nil {
+			return nil, fmt.Errorf("写入 vault epoch 失败: %w", e)
+		}
+	}
 	return v, nil
 }
 
 // mustHold 调用前已持有 v.mu
 func (v *Vault) save() error {
 	if v.db == nil {
-		f := indexFile{Rev: v.rev, Heads: v.heads}
+		f := indexFile{Rev: v.rev, Heads: v.heads, Epoch: v.epoch, MinVisibleRev: v.minVisibleRev}
 		b, err := json.Marshal(&f)
 		if err != nil {
 			return err
@@ -222,6 +254,29 @@ func (v *Vault) setHead(h *Head) {
 	v.heads[h.Path] = h
 	v.dirty[h.Path] = h
 	delete(v.dels, h.Path)
+}
+
+// newEpoch 生成库实例标识：目录名 + 随机串。重建同名库时必然变化。
+func newEpoch(dir string) string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%s-%d", filepath.Base(dir), time.Now().UnixNano())
+	}
+	return filepath.Base(dir) + "-" + hex.EncodeToString(b)
+}
+
+// Epoch 返回库实例标识，加载后不变
+func (v *Vault) Epoch() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.epoch
+}
+
+// MinVisibleRev 返回墓碑可见性下限：since 低于它的增量拉取可能漏掉已被 GC 的删除
+func (v *Vault) MinVisibleRev() int64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.minVisibleRev
 }
 
 func (v *Vault) delHead(p string) {
@@ -1452,7 +1507,24 @@ func (v *Vault) GC(days, baseDays int) (removedFiles int, removedBytes int64, er
 	// 0. 顺手清掉过期的半截上传
 	v.cleanupUploads()
 
-	// 1. 墓碑过期后从索引里移除（至少保留一年，见上面的 tombCutoff）
+	// 1. 墓碑过期后从索引里移除（至少保留一年，见上面的 tombCutoff）。
+	// 移除前先把“被移除墓碑的最大 rev”写进 min_visible_rev：since 低于它的客户端
+	// 可能漏掉这些删除，manifest 会据此返回 full_required。先写标记再删头是
+	// 保守方向——中途崩溃最多让客户端多做一次全量，不会静默漏删除。
+	var maxRemoved int64
+	for _, h := range v.heads {
+		if h.Deleted && h.Updated < tombCutoff && h.Rev > maxRemoved {
+			maxRemoved = h.Rev
+		}
+	}
+	if maxRemoved > v.minVisibleRev {
+		v.minVisibleRev = maxRemoved
+		if v.db != nil {
+			if e := v.db.setMeta("min_visible_rev", itoa(maxRemoved)); e != nil {
+				log.Printf("gc 写 min_visible_rev 失败 %s: %v", v.dir, e)
+			}
+		}
+	}
 	for p, h := range v.heads {
 		if h.Deleted && h.Updated < tombCutoff {
 			v.delHead(p)
