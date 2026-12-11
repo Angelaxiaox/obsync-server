@@ -579,7 +579,8 @@ type PutResult struct {
 func (v *Vault) findTombstoneByHash(hash string, within time.Duration) *Head {
 	cutoff := time.Now().Add(-within).Unix()
 	for _, h := range v.heads {
-		if h.Deleted && h.Hash == hash && h.Updated >= cutoff {
+		// 改名墓碑（Mtime==0）不参与“移动识别”，否则会把新路径误标成旧路径移来的。
+		if h.Deleted && h.Mtime != 0 && h.Hash == hash && h.Updated >= cutoff {
 			return h
 		}
 	}
@@ -603,6 +604,10 @@ func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int
 
 	// 0. 路径上已经是存活目录：不能拿文件覆盖，显式报类型冲突
 	if head != nil && !head.Deleted && head.Dir {
+		return PutResult{}, ErrTypeConflict
+	}
+	// 0.1 已删除目录的墓碑不能被同名文件静默替换成文件，类型切换必须显式处理。
+	if head != nil && head.Deleted && head.Dir {
 		return PutResult{}, ErrTypeConflict
 	}
 
@@ -826,6 +831,11 @@ func (v *Vault) PutFileFromPath(p, device, base, src string, size, mtime int64) 
 		v.mu.Unlock()
 		return PutResult{}, ErrTypeConflict
 	}
+	// 已删除目录的墓碑不能被同名文件静默替换成文件，类型切换必须显式处理。
+	if head != nil && head.Deleted && head.Dir {
+		v.mu.Unlock()
+		return PutResult{}, ErrTypeConflict
+	}
 
 	// 与 PutFile 一致：墓碑保护，旧设备不能靠重传复活已删除文件。
 	// 改名的墓碑 Hash 为空，不能拿空 base 去拦用户新建的同名文件。
@@ -991,7 +1001,8 @@ func (v *Vault) RestoreDir(p, device string) (int, error) {
 	prefix := p + "/"
 	n := 1
 	for path, ch := range v.heads {
-		if !ch.Deleted || !strings.HasPrefix(path, prefix) || (ch.Hash == "" && !ch.Dir) {
+		// Mtime==0 是改名墓碑，不是用户删除；整目录恢复时不能把改名前的旧路径复活。
+		if !ch.Deleted || ch.Mtime == 0 || !strings.HasPrefix(path, prefix) || (ch.Hash == "" && !ch.Dir) {
 			continue
 		}
 		v.setHead(&Head{
@@ -1159,7 +1170,9 @@ func (v *Vault) hasVersion(p, hash string) (bool, error) {
 }
 
 // PutDir 记录一个空目录。目录没有正文，Hash 为空。
-func (v *Vault) PutDir(p, device string) (PutResult, error) {
+// explicit 表示这是用户明确新建的目录（客户端 folderDirty/create 事件）；
+// false 时只允许“普通新建”，不能把服务端刚删除的目录默默推活。
+func (v *Vault) PutDir(p, device string, explicit bool) (PutResult, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
@@ -1171,12 +1184,39 @@ func (v *Vault) PutDir(p, device string) (PutResult, error) {
 	if head != nil && !head.Deleted && head.Dir {
 		return PutResult{Status: "kept", Path: p, Rev: head.Rev}, nil
 	}
+	if head != nil && head.Deleted && head.Dir && !explicit {
+		// 目录墓碑优先：没有子项的旧空壳不能靠全量扫描恢复。
+		// 例外：里面已经有别的设备写入的存活子项，说明不是旧空壳，按新目录恢复。
+		if !v.hasLiveChildrenLocked(p) {
+			return PutResult{Status: "deleted-remotely", Path: p, Rev: head.Rev,
+				Mtime: head.Mtime}, nil
+		}
+	}
+	if head != nil && head.Deleted && !head.Dir && !explicit {
+		// 已删除的文件路径上新建同名目录属于类型切换，必须由用户明确建目录触发。
+		return PutResult{}, ErrTypeConflict
+	}
 	now := time.Now().Unix()
 	v.rev++
+	status := "created"
+	if head != nil && head.Deleted {
+		status = "restored"
+	}
 	v.setHead(&Head{Path: p, Dir: true, Rev: v.rev, Device: device, Updated: now})
 	v.appendVersion(Version{Rev: v.rev, Path: p, Device: device, Op: "mkdir", Ts: now})
 	v.logEvent(map[string]any{"rev": v.rev, "op": "mkdir", "path": p, "device": device, "ts": now})
-	return PutResult{Status: "created", Path: p, Rev: v.rev}, v.save()
+	return PutResult{Status: status, Path: p, Rev: v.rev}, v.save()
+}
+
+// hasLiveChildrenLocked 判断目录前缀下是否还有存活 head（不含路径自身）。调用方必须持锁。
+func (v *Vault) hasLiveChildrenLocked(p string) bool {
+	prefix := p + "/"
+	for path, h := range v.heads {
+		if h != nil && !h.Deleted && strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // Rename 把一个已存在的文件/目录原地改名。历史记录一起搬到新路径，
@@ -1238,8 +1278,10 @@ func (v *Vault) Rename(from, to, device string) (PutResult, error) {
 				Path: c.to, Hash: c.h.Hash, Size: c.h.Size, Mtime: c.h.Mtime,
 				Rev: v.rev, Dir: c.h.Dir, Device: device, Updated: now,
 			})
-			// 改名的旧路径不算“最近删除”，Hash 留空，避免被恢复面板列出来
+			// 改名的旧路径不列进“最近删除”：Mtime 留 0，Deleted() 按此过滤。
+			// Hash 仍要保留，否则旧设备拿改名前那一版重传时墓碑保护失效。
 			v.setHead(&Head{Path: c.from, Deleted: true, Dir: c.h.Dir,
+				Hash: c.h.Hash, Size: c.h.Size, Mtime: 0,
 				Rev: v.rev, Device: device, Updated: now})
 			v.appendVersion(Version{Rev: v.rev, Path: c.to, Hash: c.h.Hash, Size: c.h.Size,
 				Device: device, Op: "rename", Prev: c.from, Ts: now})
@@ -1259,7 +1301,9 @@ func (v *Vault) Rename(from, to, device string) (PutResult, error) {
 		Path: to, Hash: head.Hash, Size: head.Size, Mtime: head.Mtime,
 		Rev: v.rev, Dir: false, Device: device, Updated: now,
 	})
-	v.setHead(&Head{Path: from, Deleted: true, Rev: v.rev, Device: device, Updated: now})
+	// 改名的旧路径不列进“最近删除”：Mtime 留 0；Hash 保留，供墓碑保护拦截旧设备重传。
+	v.setHead(&Head{Path: from, Deleted: true, Hash: head.Hash, Size: head.Size,
+		Mtime: 0, Rev: v.rev, Device: device, Updated: now})
 	v.appendVersion(Version{Rev: v.rev, Path: to, Hash: head.Hash, Size: head.Size,
 		Device: device, Op: "rename", Prev: from, Ts: now})
 	v.logEvent(map[string]any{"rev": v.rev, "op": "rename", "path": to,
@@ -1386,6 +1430,93 @@ func (v *Vault) Manifest(since int64) (int64, []*Head) {
 		return out[i].Rev < out[j].Rev
 	})
 	return v.rev, out
+}
+
+// PathStatus 是 /v1/path-status 的单条结果。has_live_files / has_live_children
+// 与服务端删除保护同口径：只看 path/ 前缀下的子项，不含路径自身。
+type PathStatus struct {
+	Path            string `json:"path"`
+	Status          string `json:"status"`
+	Dir             bool   `json:"dir"`
+	Hash            string `json:"hash,omitempty"`
+	Size            int64  `json:"size,omitempty"`
+	Mtime           int64  `json:"mtime,omitempty"`
+	Rev             int64  `json:"rev,omitempty"`
+	HasLiveFiles    bool   `json:"has_live_files"`
+	HasLiveChildren bool   `json:"has_live_children"`
+}
+
+// PathStatus 按请求顺序返回每条路径的权威状态（含重复、不存在的路径）。
+// 只读：不推进 rev，不加锁以外的副作用。
+func (v *Vault) PathStatus(paths []string) (int64, []PathStatus) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	want := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		want[p] = true
+	}
+	liveFiles := make(map[string]bool)
+	liveChildren := make(map[string]bool)
+	for hp, h := range v.heads {
+		if h == nil || h.Deleted {
+			continue
+		}
+		// 给每个请求的祖先目录累计子项；前缀本身不算自己的子项。
+		for i := strings.LastIndex(hp, "/"); i > 0; i = strings.LastIndex(hp[:i], "/") {
+			anc := hp[:i]
+			if want[anc] {
+				liveChildren[anc] = true
+				if !h.Dir {
+					liveFiles[anc] = true
+				}
+			}
+		}
+	}
+
+	out := make([]PathStatus, 0, len(paths))
+	for _, p := range paths {
+		st := PathStatus{
+			Path:            p,
+			Status:          "absent",
+			HasLiveFiles:    liveFiles[p],
+			HasLiveChildren: liveChildren[p],
+		}
+		if h := v.heads[p]; h != nil {
+			st.Dir = h.Dir
+			st.Hash = h.Hash
+			st.Size = h.Size
+			st.Mtime = h.Mtime
+			st.Rev = h.Rev
+			if h.Deleted {
+				st.Status = "deleted"
+			} else {
+				st.Status = "live"
+			}
+		}
+		out = append(out, st)
+	}
+	return v.rev, out
+}
+
+// RestoreDirCount 预览整目录恢复会带回多少个子项（不含目录本身）。
+// 只统计仍保留的删除墓碑；改名墓碑（Mtime==0）不算。
+func (v *Vault) RestoreDirCount(p string) int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	head := v.heads[p]
+	if head == nil || !head.Dir {
+		return 0
+	}
+	prefix := p + "/"
+	n := 0
+	for path, ch := range v.heads {
+		if ch.Deleted && ch.Mtime != 0 && strings.HasPrefix(path, prefix) &&
+			(ch.Hash != "" || ch.Dir) {
+			n++
+		}
+	}
+	return n
 }
 
 func (v *Vault) Head(p string) *Head {

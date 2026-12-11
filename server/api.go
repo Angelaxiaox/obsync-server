@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const serverVersion = "0.11.8"
+const serverVersion = "0.11.9"
+
+// 与插件 PATH_STATUS_BATCH 保持一致：一次最多按 2048 条路径核对状态。
+const PATH_STATUS_BATCH = 2048
 
 type Server struct {
 	dataDir   string
@@ -373,6 +376,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleted(w, r)
 	case "/v1/manifest":
 		s.handleManifest(w, r)
+	case "/v1/path-status":
+		s.handlePathStatus(w, r)
 	case "/v1/blob":
 		s.handleBlob(w, r)
 	case "/v1/versions":
@@ -552,9 +557,10 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 }
 
 type folderReq struct {
-	Vault  string `json:"vault"`
-	Path   string `json:"path"`
-	Device string `json:"device"`
+	Vault    string `json:"vault"`
+	Path     string `json:"path"`
+	Device   string `json:"device"`
+	Explicit bool   `json:"explicit,omitempty"`
 }
 
 func (s *Server) handleFolder(w http.ResponseWriter, r *http.Request) {
@@ -581,7 +587,7 @@ func (s *Server) handleFolder(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	res, err := v.PutDir(p, req.Device)
+	res, err := v.PutDir(p, req.Device, req.Explicit)
 	if err != nil {
 		if errors.Is(err, ErrTypeConflict) {
 			fail(w, http.StatusConflict, "同一路径在服务端是文件，不能当目录写；请先处理冲突")
@@ -591,7 +597,8 @@ func (s *Server) handleFolder(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "服务端处理失败，请查看服务器日志")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"status": res.Status, "path": res.Path, "rev": res.Rev})
+	writeJSON(w, 200, map[string]any{"status": res.Status, "path": res.Path,
+		"rev": res.Rev, "mtime": res.Mtime})
 }
 
 func (s *Server) handleDeleted(w http.ResponseWriter, r *http.Request) {
@@ -603,10 +610,14 @@ func (s *Server) handleDeleted(w http.ResponseWriter, r *http.Request) {
 	heads := v.Deleted()
 	out := make([]map[string]any, 0, len(heads))
 	for _, h := range heads {
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"path": h.Path, "hash": h.Hash, "size": h.Size, "dir": h.Dir,
 			"device": h.Device, "updated": h.Updated,
-		})
+		}
+		if h.Dir {
+			item["restore_count"] = v.RestoreDirCount(h.Path)
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, 200, map[string]any{"entries": out})
 }
@@ -701,6 +712,52 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		out["full_required"] = true
 	}
 	writeJSON(w, 200, out)
+}
+
+type pathStatusReq struct {
+	Vault string   `json:"vault"`
+	Paths []string `json:"paths"`
+}
+
+// handlePathStatus 按路径返回权威状态，供客户端在推断删除、目录删除、目录恢复前核对。
+// 响应形状与插件 sync-logic.ts 的 parsePathStatusResponse 对齐：
+// { rev, vault_epoch, entries:[{path,status,dir,...}] }，按请求顺序且条数相同。
+func (s *Server) handlePathStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, 405, "只支持 POST")
+		return
+	}
+	var req pathStatusReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		fail(w, 400, "请求体解析失败")
+		return
+	}
+	if len(req.Paths) == 0 {
+		fail(w, 400, "paths 不能为空")
+		return
+	}
+	if len(req.Paths) > PATH_STATUS_BATCH {
+		fail(w, 400, "一次最多查询 2048 条路径")
+		return
+	}
+	v, err := s.vault(req.Vault)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	paths := make([]string, len(req.Paths))
+	for i, raw := range req.Paths {
+		p, err := normalizePath(raw)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		paths[i] = p
+	}
+	rev, entries := v.PathStatus(paths)
+	writeJSON(w, 200, map[string]any{
+		"rev": rev, "vault_epoch": v.Epoch(), "entries": entries,
+	})
 }
 
 func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {

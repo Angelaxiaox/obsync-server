@@ -20,7 +20,7 @@ func TestNormalizePathStripsAllLeadingSlashes(t *testing.T) {
 // 目录改名在子项冲突时不能推进 rev，否则会留下 rev 空洞。
 func TestRenameDirConflictDoesNotBumpRev(t *testing.T) {
 	v := newTestVault(t)
-	if _, err := v.PutDir("d", "dev-a"); err != nil {
+	if _, err := v.PutDir("d", "dev-a", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := v.PutFile("d/a.md", "dev-a", "", []byte("a"), 1000); err != nil {
