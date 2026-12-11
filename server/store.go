@@ -1403,8 +1403,8 @@ func (v *Vault) Deleted() []*Head {
 
 	out := make([]*Head, 0, 16)
 	for _, h := range v.heads {
-		// 只列真正的删除：改名墓碑的 Hash/Mtime 都是空的，恢复不了也不该出现。
-		// 目录删除也列出来，客户端可以整目录恢复。
+		// 只列真正的删除：改名墓碑 Mtime==0（Hash 可能保留给墓碑保护），
+		// 不列出，也不参与整目录恢复。
 		if h.Deleted && h.Mtime != 0 && (h.Dir || h.Hash != "") {
 			out = append(out, h)
 		}
