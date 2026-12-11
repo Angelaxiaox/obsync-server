@@ -76,6 +76,7 @@ POST /v1/upload/chunk         上传分块
 POST /v1/upload/finish        校验 sha256 并落盘
 GET  /v1/blob?sha256=...      读取 blob
 GET  /v1/manifest             文件索引
+POST /v1/path-status          按路径批量查询 live / deleted / absent（只读）
 POST /v1/tokens               创建 / 管理设备令牌
 GET  /v1/tokens               设备与令牌列表
 GET  /v1/admin/*              审计、概览、恢复、删除记录

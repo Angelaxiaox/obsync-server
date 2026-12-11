@@ -1412,6 +1412,69 @@ func (v *Vault) Deleted() []*Head {
 	return out
 }
 
+// PathStatusEntry 是 /v1/path-status 对单条路径的判定。
+// Status 只能是 live / deleted / absent；HasLiveFiles 表示该路径下（含子目录）
+// 是否还有存活的普通文件，供客户端在删目录前核对，不必拉整库清单。
+type PathStatusEntry struct {
+	Path            string `json:"path"`
+	Status          string `json:"status"`
+	Dir             bool   `json:"dir,omitempty"`
+	Deleted         bool   `json:"deleted,omitempty"`
+	Hash            string `json:"hash,omitempty"`
+	Size            int64  `json:"size,omitempty"`
+	Mtime           int64  `json:"mtime,omitempty"`
+	Rev             int64  `json:"rev,omitempty"`
+	HasLiveFiles    bool   `json:"has_live_files"`
+	LiveFileCount   int    `json:"live_file_count"`
+	HasLiveChildren bool   `json:"has_live_children"`
+	LiveChildCount  int    `json:"live_child_count"`
+}
+
+const (
+	pathStatusLive    = "live"
+	pathStatusDeleted = "deleted"
+	pathStatusAbsent  = "absent"
+)
+
+// PathStatus 按已规范化路径查询当前 head，并统计每个路径前缀下的存活子孙。
+// 不改数据。paths 须已经过 normalizePath；按请求顺序原样返回（含重复）。
+func (v *Vault) PathStatus(paths []string) (rev int64, epoch string, entries []PathStatusEntry) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	entries = make([]PathStatusEntry, len(paths))
+	for i, p := range paths {
+		e := PathStatusEntry{Path: p, Status: pathStatusAbsent}
+		if h := v.heads[p]; h != nil {
+			if h.Deleted {
+				e.Status = pathStatusDeleted
+				e.Deleted = true
+			} else {
+				e.Status = pathStatusLive
+			}
+			e.Dir = h.Dir
+			e.Hash = h.Hash
+			e.Size = h.Size
+			e.Mtime = h.Mtime
+			e.Rev = h.Rev
+		}
+		prefix := p + "/"
+		for hp, h := range v.heads {
+			if h.Deleted || !strings.HasPrefix(hp, prefix) {
+				continue
+			}
+			e.LiveChildCount++
+			if !h.Dir {
+				e.LiveFileCount++
+			}
+		}
+		e.HasLiveFiles = e.LiveFileCount > 0
+		e.HasLiveChildren = e.LiveChildCount > 0
+		entries[i] = e
+	}
+	return v.rev, v.epoch, entries
+}
+
 // Manifest 返回 rev > since 的所有条目（含删除墓碑）
 func (v *Vault) Manifest(since int64) (int64, []*Head) {
 	v.mu.Lock()
