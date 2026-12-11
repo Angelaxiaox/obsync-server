@@ -169,7 +169,7 @@ func TestPathStatusReportsTombstoneAndLiveChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rev, got := v.PathStatus([]string{"live", "live/a.md", "gone", "orphan", "missing", "live"})
+	rev, _, got := v.PathStatus([]string{"live", "live/a.md", "gone", "orphan", "missing", "live"})
 	if rev <= 0 || len(got) != 6 {
 		t.Fatalf("rev=%d len=%d", rev, len(got))
 	}

@@ -1172,9 +1172,10 @@ func (v *Vault) hasVersion(p, hash string) (bool, error) {
 // PutDir 记录一个空目录。目录没有正文，Hash 为空。
 // explicit 表示这是用户明确新建的目录（客户端 folderDirty/create 事件）；
 // false 时只允许“普通新建”，不能把服务端刚删除的目录默默推活。
-func (v *Vault) PutDir(p, device string, explicit bool) (PutResult, error) {
+func (v *Vault) PutDir(p, device string, explicit ...bool) (PutResult, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	expl := len(explicit) > 0 && explicit[0]
 
 	head := v.heads[p]
 	// 存活文件不能被目录覆盖；存活目录保持幂等，不碰 Updated/Rev
@@ -1184,7 +1185,7 @@ func (v *Vault) PutDir(p, device string, explicit bool) (PutResult, error) {
 	if head != nil && !head.Deleted && head.Dir {
 		return PutResult{Status: "kept", Path: p, Rev: head.Rev}, nil
 	}
-	if head != nil && head.Deleted && head.Dir && !explicit {
+	if head != nil && head.Deleted && head.Dir && !expl {
 		// 目录墓碑优先：没有子项的旧空壳不能靠全量扫描恢复。
 		// 例外：里面已经有别的设备写入的存活子项，说明不是旧空壳，按新目录恢复。
 		if !v.hasLiveChildrenLocked(p) {
@@ -1192,7 +1193,7 @@ func (v *Vault) PutDir(p, device string, explicit bool) (PutResult, error) {
 				Mtime: head.Mtime}, nil
 		}
 	}
-	if head != nil && head.Deleted && !head.Dir && !explicit {
+	if head != nil && head.Deleted && !head.Dir && !expl {
 		// 已删除的文件路径上新建同名目录属于类型切换，必须由用户明确建目录触发。
 		return PutResult{}, ErrTypeConflict
 	}
@@ -1492,73 +1493,6 @@ func (v *Vault) Manifest(since int64) (int64, []*Head) {
 		}
 		return out[i].Rev < out[j].Rev
 	})
-	return v.rev, out
-}
-
-// PathStatus 是 /v1/path-status 的单条结果。has_live_files / has_live_children
-// 与服务端删除保护同口径：只看 path/ 前缀下的子项，不含路径自身。
-type PathStatus struct {
-	Path            string `json:"path"`
-	Status          string `json:"status"`
-	Dir             bool   `json:"dir"`
-	Hash            string `json:"hash,omitempty"`
-	Size            int64  `json:"size,omitempty"`
-	Mtime           int64  `json:"mtime,omitempty"`
-	Rev             int64  `json:"rev,omitempty"`
-	HasLiveFiles    bool   `json:"has_live_files"`
-	HasLiveChildren bool   `json:"has_live_children"`
-}
-
-// PathStatus 按请求顺序返回每条路径的权威状态（含重复、不存在的路径）。
-// 只读：不推进 rev，不加锁以外的副作用。
-func (v *Vault) PathStatus(paths []string) (int64, []PathStatus) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	want := make(map[string]bool, len(paths))
-	for _, p := range paths {
-		want[p] = true
-	}
-	liveFiles := make(map[string]bool)
-	liveChildren := make(map[string]bool)
-	for hp, h := range v.heads {
-		if h == nil || h.Deleted {
-			continue
-		}
-		// 给每个请求的祖先目录累计子项；前缀本身不算自己的子项。
-		for i := strings.LastIndex(hp, "/"); i > 0; i = strings.LastIndex(hp[:i], "/") {
-			anc := hp[:i]
-			if want[anc] {
-				liveChildren[anc] = true
-				if !h.Dir {
-					liveFiles[anc] = true
-				}
-			}
-		}
-	}
-
-	out := make([]PathStatus, 0, len(paths))
-	for _, p := range paths {
-		st := PathStatus{
-			Path:            p,
-			Status:          "absent",
-			HasLiveFiles:    liveFiles[p],
-			HasLiveChildren: liveChildren[p],
-		}
-		if h := v.heads[p]; h != nil {
-			st.Dir = h.Dir
-			st.Hash = h.Hash
-			st.Size = h.Size
-			st.Mtime = h.Mtime
-			st.Rev = h.Rev
-			if h.Deleted {
-				st.Status = "deleted"
-			} else {
-				st.Status = "live"
-			}
-		}
-		out = append(out, st)
-	}
 	return v.rev, out
 }
 

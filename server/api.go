@@ -19,9 +19,6 @@ import (
 
 const serverVersion = "0.11.9"
 
-// 与插件 PATH_STATUS_BATCH 保持一致：一次最多按 2048 条路径核对状态。
-const PATH_STATUS_BATCH = 2048
-
 type Server struct {
 	dataDir   string
 	backupDir string
@@ -758,52 +755,6 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		out["full_required"] = true
 	}
 	writeJSON(w, 200, out)
-}
-
-type pathStatusReq struct {
-	Vault string   `json:"vault"`
-	Paths []string `json:"paths"`
-}
-
-// handlePathStatus 按路径返回权威状态，供客户端在推断删除、目录删除、目录恢复前核对。
-// 响应形状与插件 sync-logic.ts 的 parsePathStatusResponse 对齐：
-// { rev, vault_epoch, entries:[{path,status,dir,...}] }，按请求顺序且条数相同。
-func (s *Server) handlePathStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		fail(w, 405, "只支持 POST")
-		return
-	}
-	var req pathStatusReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		fail(w, 400, "请求体解析失败")
-		return
-	}
-	if len(req.Paths) == 0 {
-		fail(w, 400, "paths 不能为空")
-		return
-	}
-	if len(req.Paths) > PATH_STATUS_BATCH {
-		fail(w, 400, "一次最多查询 2048 条路径")
-		return
-	}
-	v, err := s.vault(req.Vault)
-	if err != nil {
-		fail(w, 400, err.Error())
-		return
-	}
-	paths := make([]string, len(req.Paths))
-	for i, raw := range req.Paths {
-		p, err := normalizePath(raw)
-		if err != nil {
-			fail(w, 400, err.Error())
-			return
-		}
-		paths[i] = p
-	}
-	rev, entries := v.PathStatus(paths)
-	writeJSON(w, 200, map[string]any{
-		"rev": rev, "vault_epoch": v.Epoch(), "entries": entries,
-	})
 }
 
 func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
