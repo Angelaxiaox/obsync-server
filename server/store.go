@@ -587,6 +587,32 @@ func (v *Vault) findTombstoneByHash(hash string, within time.Duration) *Head {
 	return nil
 }
 
+
+// putTypeConflict 文件写入路径上已是目录（存活或墓碑）时，类型冲突。
+// PutFile / PutFileFromPath 共用，避免两处判断漂移。
+func putTypeConflict(head *Head) error {
+	if head == nil {
+		return nil
+	}
+	if head.Dir {
+		return ErrTypeConflict
+	}
+	return nil
+}
+
+// putTombstoneGuard 旧设备带着删除前版本回来时，不能复活。
+// 命中则返回 deleted-remotely 结果；未命中返回 ok=false。
+func putTombstoneGuard(head *Head, base, inHash string) (PutResult, bool) {
+	if head == nil || !head.Deleted || head.Hash == "" {
+		return PutResult{}, false
+	}
+	if base == head.Hash || head.Hash == inHash {
+		return PutResult{Status: "deleted-remotely", Path: head.Path, Hash: head.Hash,
+			Rev: head.Rev, Mtime: head.Mtime}, true
+	}
+	return PutResult{}, false
+}
+
 // PutFile 是核心：服务端裁决客户端上传的改动。
 // base 是客户端上次同步时看到的服务端版本哈希；base == 当前 head 说明是干净快进。
 func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int64) (PutResult, error) {
@@ -602,22 +628,15 @@ func (v *Vault) PutFile(p, device string, base string, content []byte, mtime int
 	head := v.heads[p]
 	now := time.Now().Unix()
 
-	// 0. 路径上已经是存活目录：不能拿文件覆盖，显式报类型冲突
-	if head != nil && !head.Deleted && head.Dir {
-		return PutResult{}, ErrTypeConflict
-	}
-	// 0.1 已删除目录的墓碑不能被同名文件静默替换成文件，类型切换必须显式处理。
-	if head != nil && head.Deleted && head.Dir {
-		return PutResult{}, ErrTypeConflict
+	// 0. 目录类型冲突（存活或墓碑）
+	if err := putTypeConflict(head); err != nil {
+		return PutResult{}, err
 	}
 
 	// 1. 墓碑保护：旧设备带着删除前的那一版回来，不能复活。
-	//    base == 墓碑 hash 说明客户端是基于“被删掉的那版”在改/重传；
-	//    内容等于墓碑本体也一样。返回 deleted-remotely，由客户端跟随删除或留本地副本。
-	if head != nil && head.Deleted && head.Hash != "" &&
-		(base == head.Hash || head.Hash == inHash) {
-		return PutResult{Status: "deleted-remotely", Path: p, Hash: head.Hash,
-			Rev: head.Rev, Mtime: head.Mtime}, nil
+	if res, ok := putTombstoneGuard(head, base, inHash); ok {
+		res.Path = p
+		return res, nil
 	}
 
 	// 2. 服务端没有这个文件（或删除后由用户显式重建）：直接建立
@@ -826,23 +845,13 @@ func (v *Vault) PutFileFromPath(p, device, base, src string, size, mtime int64) 
 	head := v.heads[p]
 	now := time.Now().Unix()
 
-	// 与 PutFile 一致：不能拿文件覆盖存活目录
-	if head != nil && !head.Deleted && head.Dir {
+	// 与 PutFile 一致：目录类型冲突 / 墓碑保护
+	if err := putTypeConflict(head); err != nil {
 		v.mu.Unlock()
-		return PutResult{}, ErrTypeConflict
+		return PutResult{}, err
 	}
-	// 已删除目录的墓碑不能被同名文件静默替换成文件，类型切换必须显式处理。
-	if head != nil && head.Deleted && head.Dir {
-		v.mu.Unlock()
-		return PutResult{}, ErrTypeConflict
-	}
-
-	// 与 PutFile 一致：墓碑保护，旧设备不能靠重传复活已删除文件。
-	// 改名的墓碑 Hash 为空，不能拿空 base 去拦用户新建的同名文件。
-	if head != nil && head.Deleted && head.Hash != "" &&
-		(base == head.Hash || head.Hash == inHash) {
-		res := PutResult{Status: "deleted-remotely", Path: p, Hash: head.Hash,
-			Rev: head.Rev, Mtime: head.Mtime}
+	if res, ok := putTombstoneGuard(head, base, inHash); ok {
+		res.Path = p
 		v.mu.Unlock()
 		return res, nil
 	}
