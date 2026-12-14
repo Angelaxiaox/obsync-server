@@ -1,6 +1,8 @@
 # obsync-server
 
-Obsidian 同步服务端。每台设备把改动和上次的 `base_rev` 交给服务端，服务端合并后返回新的 `rev`；客户端不比较时钟，也不互相覆盖。
+Obsidian 同步服务端，当前版本 **1.0.0**。每台设备把改动和上次的 `base_rev` 交给服务端，服务端合并后返回新的 `rev`；客户端不比较时钟，也不互相覆盖。
+
+1.0.0 是源码结构调整：把原来的 `store.go` 拆开，并补了 HTTP / 多设备表征测试。同步行为、协议、存储格式和 HTTP 接口与拆分前相同。
 
 ## 特性
 
@@ -12,12 +14,39 @@ Obsidian 同步服务端。每台设备把改动和上次的 `base_rev` 交给�
 - **安全**：HTTPS / TLS、服务令牌与设备令牌、速率限制、审计日志、失败关闭。
 - **管理面板**：`/v1/admin/ui`，查看 vault、审计、删除记录、恢复版本。
 
-## 目录
+## 源码结构（1.0）
+
+全部 Go 代码都在 `server/`，同一个 `package main`。1.0 把原先集中在 `store.go` 里的写入路径拆成四个文件，函数体未改：
 
 ```text
-server/            Go 服务端源码
-server/deploy/     systemd / nginx / Caddy / 备份 / 告警模板
+server/
+  main.go                 启动、命令行参数、优雅停机
+  api.go                  HTTP 路由、鉴权、限流、/v1/* 接口（含 serverVersion）
+  merge.go                git merge-file 三方合并
+  upload.go               分块上传
+  tokens.go / devices.go  设备令牌
+  admin.go / admin_ui.*   管理面板
+  audit.go                HTTP 审计
+  plugin.go               插件包热更新
+  cleanup_conflicts.go    离线清理内容与主文件完全相同的冲突副本
+  store.go                Vault 类型、加载/保存、blob、路径规范化、索引查询
+  store_put.go            PutFile / PutFileFromPath / PutDir / Rename / Restore
+  store_merge.go          冲突命名、Resolve、重复冲突副本清理
+  store_tombstone.go      Delete、墓碑保护、GC
+  store_db.go             SQLite 索引（heads / versions / events）
+  *_test.go               单元测试与 HTTP / 多设备表征测试
+server/deploy/            systemd / nginx / Caddy / 备份 / 告警模板
 ```
+
+`store.go` 仍负责库的生命周期和只读查询；真正改索引的写入拆到：
+
+| 文件 | 职责 |
+|---|---|
+| `store_put.go` | 文件/目录写入、改名、从墓碑或历史恢复 |
+| `store_merge.go` | 冲突副本命名与 `Resolve`、离线清理入口 |
+| `store_tombstone.go` | 删除、墓碑守卫、最近删除列表、GC |
+
+`store_merge.go` 处理冲突副本路径；`merge.go` 才是调用 `git merge-file` 的文本三方合并。两者不要混。
 
 ## 构建
 

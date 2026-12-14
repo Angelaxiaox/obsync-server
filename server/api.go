@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const serverVersion = "0.11.9"
+const serverVersion = "1.0.0"
 
 type Server struct {
 	dataDir   string
